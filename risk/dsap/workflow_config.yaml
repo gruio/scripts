@@ -1,0 +1,116 @@
+# 工作流配置文件
+workflows:
+  # 内容安全检测工作流
+  content_security_check:
+    name: "内容安全检测"
+    desc: "对输入内容进行多维度安全检测"
+    version: "1.0.0"
+
+    # 工作流输入
+    inputs:
+      - name: "raw_content"
+        type: "string"
+        desc: "原始内容"
+      - name: "source_ip"
+        type: "string"
+        desc: "来源IP"
+      - name: "user_id"
+        type: "string"
+        desc: "用户ID"
+
+    # 工作流输出
+    outputs:
+      - name: "risk_score"
+        type: "integer"
+        desc: "综合风险评分"
+      - name: "risk_details"
+        type: "object"
+        desc: "详细风险信息"
+      - name: "action_required"
+        type: "string"
+        desc: "建议操作"
+
+    # 执行步骤定义
+    steps:
+      # 步骤1: 字典检测
+      - id: "dict_check"
+        plugin: "oper_dict"
+        inputs:
+          content: "${workflow.inputs.raw_content}"
+          dict_type: "sensitive"
+        outputs:
+          dict_match: "match_result"
+          dict_words: "match_words"
+          dict_risk: "risk_level"
+
+      # 步骤2: 正则表达式检测
+      - id: "regex_check"
+        plugin: "oper_hs_sens"
+        inputs:
+          content: "${workflow.inputs.raw_content}"
+          rule_set: "content_rules"
+        outputs:
+          regex_matches: "matches"
+          regex_count: "total_matches"
+
+      # 步骤3: IP地理位置检测
+      - id: "ip_geo_check"
+        plugin: "oper_ip_geo"
+        inputs:
+          ip_address: "${workflow.inputs.source_ip}"
+        outputs:
+          ip_country: "country"
+          ip_province: "province"
+          ip_city: "city"
+          is_foreign: "is_abroad"
+
+      # 步骤4: 风险评估汇总
+      - id: "risk_assessment"
+        plugin: "risk_aggregator"
+        depends_on: ["dict_check", "regex_check", "ip_geo_check"]
+        inputs:
+          dict_risk: "${steps.dict_check.outputs.dict_risk}"
+          regex_count: "${steps.regex_check.outputs.regex_count}"
+          is_foreign_ip: "${steps.ip_geo_check.outputs.is_foreign}"
+          user_id: "${workflow.inputs.user_id}"
+        outputs:
+          final_score: "risk_score"
+          risk_info: "risk_details"
+          suggested_action: "action_required"
+
+    # 执行策略
+    execution:
+      mode: "parallel"  # parallel | sequential
+      timeout: 30000    # 30秒超时
+      retry_count: 2
+
+    # 条件执行规则
+    conditions:
+      - step: "ip_geo_check"
+        condition: "${workflow.inputs.source_ip} != ''"
+      - step: "risk_assessment"
+        condition: "always"
+
+  # 简单文本检测工作流
+  simple_text_check:
+    name: "简单文本检测"
+    desc: "仅进行基础的文本内容检测"
+
+    inputs:
+      - name: "text"
+        type: "string"
+
+    outputs:
+      - name: "is_safe"
+        type: "boolean"
+      - name: "detected_words"
+        type: "array<string>"
+
+    steps:
+      - id: "basic_dict_check"
+        plugin: "oper_dict"
+        inputs:
+          content: "${workflow.inputs.text}"
+        outputs:
+          safe_flag: "match_result"
+          words_found: "match_words"

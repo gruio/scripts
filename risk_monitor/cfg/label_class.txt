@@ -1,0 +1,22 @@
+<edit-config>
+	<dscp xmlns="urn:dsap:xml:ns:yang:dscp" nc:operation="merge">
+		<label-class-list>
+			<label-class>
+				<key>300300003</key>
+				<expr><![CDATA[300000001|30040000]]></expr>
+				<alias>自然人身份标识</alias>
+				<class>A 用户身份和鉴权信息|A1 用户身份和标识信息|A1-1 自然人身份标识</class>
+				<level>第3级</level>
+				<industry>中国移动</industry>
+			</label-class>
+			<label-class>
+				<key>300300001</key>
+				<expr><![CDATA[300000001]]></expr>
+				<alias>网络身份标识</alias>
+				<class>A 用户身份和鉴权信息|A1 用户身份和标识信息|A1-2 网络身份标识</class>
+				<level>第3级</level>
+				<industry>中国移动</industry>
+			</label-class>
+		</label-class-list>
+	</dscp>
+</edit-config>

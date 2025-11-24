@@ -1,0 +1,20 @@
+<edit-config>
+    <dscp xmlns="urn:dsap:xml:ns:yang:dscp" nc:operation="merge">
+        <label-md5-list>
+            <label-md5>
+                <key>300100000</key>
+                <values>
+                    <value>bd05e003c0d864259e2ca4811db07803</value>
+                    <value>bd05e003c0d864259e2ca4811db07804</value>
+                </values>
+            </label-md5>
+            <label-md5>
+                <key>300100001</key>
+                <values>
+                    <value>bd05e003c0d864259e2ca4811db07803</value>
+                    <value>bd05e003c0d864259e2ca4811db07804</value>
+                </values>
+            </label-md5>
+        </label-md5-list>
+    </dscp>
+</edit-config>

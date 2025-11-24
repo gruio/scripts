@@ -1,0 +1,100 @@
+# 插件注册表配置
+plugins:
+  # 字典检测插件
+  oper_dict:
+    name: "Dictionary Operator"
+    version: "1.0.0"
+    library: "liboper_dict.so" # 插件库文件
+    entry_point: "oper_dict_create"
+    category: "content_analysis"
+
+    # 输入参数定义
+    inputs:
+      - name: "content"
+        type: "string"
+        required: true
+        description: "待检测内容"
+      - name: "dict_type"
+        type: "string"
+        required: false
+        default: "sensitive"
+        description: "字典类型"
+
+    # 输出结果定义
+    outputs:
+      - name: "match_result"
+        type: "boolean"
+        description: "是否匹配"
+      - name: "match_words"
+        type: "array<string>"
+        description: "匹配的敏感词列表"
+      - name: "risk_level"
+        type: "integer"
+        description: "风险等级"
+
+    # 配置参数
+    config:
+      dict_file: "/etc/dict/sensitive.txt" # 字典文件路径
+      case_sensitive: false # 是否区分大小写
+      max_matches: 100 # 最大匹配数
+
+  # IP地理位置插件
+  oper_ip_geo:
+    name: "IP Geolocation Operator"
+    version: "1.0.0"
+    library: "liboper_ip_geo.so" # 插件库文件
+    entry_point: "ip_geo_create"
+    category: "network_analysis"
+
+    inputs:
+      - name: "ip_address"
+        type: "string"
+        required: true
+        description: "IP地址"
+
+    outputs:
+      - name: "country"
+        type: "string"
+        description: "国家"
+      - name: "province"
+        type: "string"
+        description: "省份"
+      - name: "city"
+        type: "string"
+        description: "城市"
+      - name: "is_abroad"
+        type: "boolean"
+        description: "是否境外IP"
+
+    config:
+      geo_db_path: "/etc/geo/GeoLite2-City.mmdb" # IP地理位置数据库路径
+      domestic_country: "CN" # 境内国家代码
+
+  # Hyperscan敏感内容检测
+  oper_hs_sens:
+    name: "Hyperscan Sensitive Content"
+    version: "1.0.0"
+    library: "liboper_hs_sens.so" # 插件库文件
+    entry_point: "hs_sens_create"
+    category: "content_analysis"
+
+    inputs:
+      - name: "content"
+        type: "string"
+        required: true
+      - name: "rule_set"
+        type: "string"
+        required: false
+        default: "default"
+
+    outputs:
+      - name: "matches"
+        type: "array<object>"
+        description: "匹配结果列表"
+      - name: "total_matches"
+        type: "integer"
+        description: "匹配总数"
+
+    config:
+      rules_file: "/etc/rules/sensitive.rules" # 规则文件路径
+      compile_flags: "HS_FLAG_CASELESS" # 编译标志

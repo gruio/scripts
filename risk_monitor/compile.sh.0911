@@ -1,0 +1,1024 @@
+#!/bin/bash
+#
+# DLP编译脚本
+# 用途: 编译DLP监控相关组件并复制到目标目录
+# 版本: 1.2.0
+# 日期: $(date +%Y-%m-%d)
+
+# 严格模式设置
+set -euo pipefail
+IFS=$'\n\t'
+
+###################
+# 常量定义
+###################
+readonly SCRIPT_VERSION="1.2.0"
+readonly SCRIPT_NAME=$(basename "$0")
+readonly SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+readonly DEFAULT_CONFIG_FILE="${SCRIPT_DIR}/compile.conf"
+readonly DEFAULT_LOG_DIR="${SCRIPT_DIR}/logs"
+readonly DEFAULT_BACKUP_DIR="${SCRIPT_DIR}/backups"
+readonly DEFAULT_CACHE_DIR="${SCRIPT_DIR}/.cache"
+
+# 颜色定义
+readonly BOLD="\033[1m"
+readonly GREEN="\033[32m"
+readonly YELLOW="\033[33m"
+readonly RED="\033[31m"
+readonly BLUE="\033[34m"
+readonly CYAN="\033[36m"
+readonly MAGENTA="\033[35m"
+readonly BG_GREEN="\033[42m"
+readonly BG_RED="\033[41m"
+readonly RESET="\033[0m"
+
+# 日志级别
+readonly LOG_LEVEL_DEBUG=0
+readonly LOG_LEVEL_INFO=1
+readonly LOG_LEVEL_WARN=2
+readonly LOG_LEVEL_ERROR=3
+
+###################
+# 全局变量
+###################
+declare -g LOG_FILE=""
+declare -g PATH_SEPARATOR="/"
+declare -g CURRENT_LOG_LEVEL=$LOG_LEVEL_INFO
+declare -g START_TIME=0
+declare -g END_TIME=0
+
+# 配置变量
+declare -g COMPILE_PATH=""
+declare -g BINARY_PATH=""
+declare -g BUILD_OPTS=""
+declare -g JOB_CPUS=0
+declare -g DEBUG_MODE=0
+declare -g AUTO_BACKUP=0
+declare -g AUTO_VERIFY=1
+declare -g AUTO_REPORT=0
+declare -g LOG_LEVEL=1
+declare -g SHOW_PROGRESS=1
+declare -g ENABLE_PARALLEL=0
+declare -g AUTO_CLEANUP=1
+declare -g VERBOSE_LOG=0
+declare -g BACKUP_KEEP_COUNT=5
+declare -g BUILD_CMD=""
+declare -g COMPONENTS=()
+
+###################
+# 工具函数
+###################
+
+# 打印标题
+print_header() {
+    local title=$1
+    echo -e "\n${BOLD}${BLUE}=======================================================${RESET}"
+    echo -e "${BOLD}${BLUE}  $title${RESET}"
+    echo -e "${BOLD}${BLUE}=======================================================${RESET}\n"
+}
+
+# 打印步骤
+print_step() {
+    local step=$1
+    echo -e "\n${BOLD}${CYAN}[步骤]${RESET} $step"
+}
+
+# 开始计时
+start_timer() {
+    START_TIME=$(date +%s)
+    log "DEBUG" "开始计时"
+}
+
+# 停止计时
+stop_timer() {
+    END_TIME=$(date +%s)
+    local duration=$((END_TIME - START_TIME))
+    log "INFO" "总执行时间: $(format_duration $duration)"
+}
+
+# 日志函数
+log() {
+    local level=$1
+    local message=$2
+    local color=$GREEN
+    local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
+    local log_level_str=""
+
+    case $level in
+    "DEBUG")
+        color=$MAGENTA
+        log_level_str="DEBUG"
+        [ "$LOG_LEVEL" -gt $LOG_LEVEL_DEBUG ] && return 0
+        ;;
+    "INFO")
+        color=$GREEN
+        log_level_str="INFO"
+        [ "$LOG_LEVEL" -gt $LOG_LEVEL_INFO ] && return 0
+        ;;
+    "WARN")
+        color=$YELLOW
+        log_level_str="WARN"
+        [ "$LOG_LEVEL" -gt $LOG_LEVEL_WARN ] && return 0
+        ;;
+    "ERROR")
+        color=$RED
+        log_level_str="ERROR"
+        [ "$LOG_LEVEL" -gt $LOG_LEVEL_ERROR ] && return 0
+        ;;
+    *)
+        color=$WHITE
+        log_level_str="UNKNOWN"
+        ;;
+    esac
+
+    echo -e "${timestamp} ${color}[$log_level_str]${RESET} $message"
+    [ -n "$LOG_FILE" ] && echo "${timestamp} [$log_level_str] $message" >>"$LOG_FILE"
+}
+
+# 错误处理函数
+handle_error() {
+    local exit_code=$?
+    local line_number=$1
+    local command=$2
+    local error_message=$3
+
+    # 记录错误信息
+    log "ERROR" "命令执行失败 (退出码: $exit_code): $command 在第 $line_number 行"
+    [ -n "$error_message" ] && log "ERROR" "$error_message"
+
+    # 记录详细错误信息到日志文件
+    if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ]; then
+        log "INFO" "详细错误信息请查看日志文件: $LOG_FILE"
+    fi
+
+    # 如果设置了自动继续，则直接返回
+    if [ "$AUTO_CONTINUE_ON_ERROR" == "1" ]; then
+        log "WARN" "自动继续模式：跳过错误继续执行"
+        return 0
+    fi
+
+    # 交互式错误处理
+    echo -e "\n${YELLOW}命令失败。您想要:${RESET}"
+    echo -e "  ${BOLD}1.${RESET} 重试该命令"
+    echo -e "  ${BOLD}2.${RESET} 跳过并继续"
+    echo -e "  ${BOLD}3.${RESET} 中止脚本"
+    echo -e "${YELLOW}请选择 [1-3]:${RESET} "
+    read -r choice
+
+    case $choice in
+    1) return 1 ;;        # 重试
+    2) return 0 ;;        # 继续
+    *) exit $exit_code ;; # 中止
+    esac
+}
+
+# 进度条函数
+show_progress() {
+    local duration=$1
+    local message=$2
+    local elapsed=0
+    local progress=0
+    local bar_size=40
+
+    [ "$SHOW_PROGRESS" -eq 0 ] && return 0
+
+    echo -ne "${message} ["
+
+    while [ $elapsed -lt $duration ]; do
+        progress=$((elapsed * bar_size / duration))
+        echo -ne "\r${message} ["
+        for ((i = 0; i < $bar_size; i++)); do
+            if [ $i -lt $progress ]; then
+                echo -ne "${GREEN}#${RESET}"
+            else
+                echo -ne " "
+            fi
+        done
+        percent=$((elapsed * 100 / duration))
+        echo -ne "] ${percent}%"
+        sleep 0.1
+        elapsed=$((elapsed + 1))
+    done
+
+    echo -ne "\r${message} ["
+    for ((i = 0; i < $bar_size; i++)); do
+        echo -ne "${GREEN}#${RESET}"
+    done
+    echo -e "] 100%"
+}
+
+# 格式化时间
+format_duration() {
+    local seconds=$1
+    local minutes=$((seconds / 60))
+    local remaining_seconds=$((seconds % 60))
+
+    if [ "$minutes" -gt 0 ]; then
+        echo "${minutes}分${remaining_seconds}秒"
+    else
+        echo "${seconds}秒"
+    fi
+}
+
+# 检查目录是否存在
+check_dir() {
+    local dir=$1
+    if [ ! -d "$dir" ]; then
+        log "ERROR" "目录不存在: $dir"
+        return 1
+    fi
+    log "DEBUG" "目录检查通过: $dir"
+    return 0
+}
+
+# 创建目录
+create_dir() {
+    local dir=$1
+    if [ ! -d "$dir" ]; then
+        mkdir -p "$dir" || {
+            log "ERROR" "无法创建目录: $dir"
+            return 1
+        }
+        log "INFO" "创建目录: $dir"
+    else
+        log "DEBUG" "目录已存在: $dir"
+    fi
+    return 0
+}
+
+# 检查依赖
+check_dependencies() {
+    print_step "检查依赖"
+
+    local missing_deps=0
+    local required_tools=("gcc" "make" "bash" "rsync")
+
+    for tool in "${required_tools[@]}"; do
+        if ! command -v "$tool" &>/dev/null; then
+            log "ERROR" "缺少必要工具: $tool"
+            missing_deps=$((missing_deps + 1))
+        else
+            log "DEBUG" "找到工具: $tool ($(command -v "$tool"))"
+        fi
+    done
+
+    if [ $missing_deps -gt 0 ]; then
+        log "ERROR" "缺少 $missing_deps 个必要工具，请安装后重试"
+        exit 1
+    fi
+
+    log "INFO" "所有依赖检查通过"
+}
+
+# 检查操作系统
+check_os() {
+    if [[ "$OSTYPE" == "msys"* ]] || [[ "$OSTYPE" == "cygwin"* ]] || [[ "$OSTYPE" == "win"* ]]; then
+        PATH_SEPARATOR="\\"
+        log "INFO" "检测到Windows环境，使用路径分隔符: $PATH_SEPARATOR"
+    else
+        PATH_SEPARATOR="/"
+        log "INFO" "检测到Unix/Linux环境，使用路径分隔符: $PATH_SEPARATOR"
+    fi
+
+    update_paths
+}
+
+# 更新路径
+update_paths() {
+    # 规范化路径
+    normalize_path() {
+        local path=$1
+        path=${path%/}                         # 移除末尾的斜杠
+        path=$(echo "$path" | sed 's#/\+#/#g') # 替换连续的斜杠为单个斜杠
+        if [[ "$path" != /* ]]; then
+            path="$PWD/$path" # 处理相对路径
+        fi
+        echo "$path"
+    }
+
+    # 确保目录存在
+    ensure_dir() {
+        local dir=$1
+        local create=${2:-0}
+        if [ ! -d "$dir" ]; then
+            if [ "$create" -eq 1 ]; then
+                mkdir -p "$dir" || {
+                    log "ERROR" "无法创建目录: $dir"
+                    return 1
+                }
+                log "INFO" "创建目录: $dir"
+            else
+                log "WARN" "目录不存在: $dir"
+            fi
+        fi
+        return 0
+    }
+
+    # 规范化基础路径
+    COMPILE_PATH=$(normalize_path "$COMPILE_PATH")
+    BINARY_PATH=$(normalize_path "$BINARY_PATH")
+
+    # 检查编译目录
+    if [ ! -d "$COMPILE_PATH" ]; then
+        log "ERROR" "编译目录不存在: $COMPILE_PATH"
+        return 1
+    fi
+
+    # 检查编译脚本
+    local build_script="${COMPILE_PATH}/build/build.sh"
+    if [ ! -f "$build_script" ]; then
+        log "ERROR" "编译脚本不存在: $build_script"
+        return 1
+    fi
+
+    # 构建编译命令
+    BUILD_CMD="cd ${COMPILE_PATH} && ${build_script} --targets ${BUILD_OPTS} --arch x86_64 --job-cpus ${JOB_CPUS}"
+    [ "$DEBUG_MODE" == "1" ] && BUILD_CMD="${BUILD_CMD} --debug"
+    BUILD_CMD="${BUILD_CMD} --paths"
+
+    # 创建目标目录
+    mkdir -p "$BINARY_PATH" || {
+        log "ERROR" "无法创建目标目录: $BINARY_PATH"
+        return 1
+    }
+
+    log "DEBUG" "路径更新完成:"
+    log "DEBUG" "  编译路径: $COMPILE_PATH"
+    log "DEBUG" "  安装路径: $BINARY_PATH"
+    log "DEBUG" "  编译命令: $BUILD_CMD"
+
+    return 0
+}
+
+# 解析配置文件中的模块
+parse_module_config() {
+    local module_name=$1
+    local config_file=$2
+    local current_section=""
+    local -A module_config
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        # 跳过注释和空行
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "$line" ]] && continue
+
+        # 检查是否是模块开始标记
+        if [[ "$line" =~ ^([A-Z_]+):$ ]]; then
+            current_section="${BASH_REMATCH[1]}"
+            continue
+        fi
+
+        # 如果当前在目标模块中
+        if [ "$current_section" = "$module_name" ]; then
+            # 解析键值对
+            if [[ "$line" =~ ^[[:space:]]*([a-zA-Z_]+)=(.*)$ ]]; then
+                local key="${BASH_REMATCH[1]}"
+                local value="${BASH_REMATCH[2]}"
+                # 处理数组类型的值
+                if [[ "$value" =~ ^\[(.*)\]$ ]]; then
+                    value="${BASH_REMATCH[1]}"
+                    # 将逗号分隔的字符串转换为数组
+                    IFS=',' read -ra array_values <<< "$value"
+                    value="${array_values[*]}"
+                fi
+                module_config[$key]="$value"
+            fi
+        fi
+    done < "$config_file"
+
+    # 返回模块配置
+    for key in "${!module_config[@]}"; do
+        echo "$key=${module_config[$key]}"
+    done
+}
+
+# 编译模块
+compile_module() {
+    local module_name=$1
+    local config_file=$2
+
+    print_header "编译 $module_name 模块"
+    log "INFO" "开始编译 $module_name"
+
+    # 解析模块配置
+    local -A module_config
+    while IFS='=' read -r key value; do
+        module_config[$key]="$value"
+    done < <(parse_module_config "$module_name" "$config_file")
+
+    # 检查必要配置
+    if [ -z "${module_config[compile_dir]}" ] || [ -z "${module_config[build_cmd]}" ]; then
+        log "ERROR" "模块 $module_name 缺少必要配置"
+        return 1
+    fi
+
+    # 执行编译命令
+    local start_time=$(date +%s)
+    if eval "${module_config[build_cmd]}"; then
+        local end_time=$(date +%s)
+        local duration=$((end_time - start_time))
+        log "INFO" "$module_name 编译成功，耗时: $(format_duration $duration)"
+
+        # 复制文件
+        copy_module_files "$module_name" "${module_config[target_path]}" "${module_config[target_libs]}" "${module_config[wildcard_libs]}"
+        return 0
+    else
+        log "ERROR" "$module_name 编译失败"
+        return 1
+    fi
+}
+
+# 复制模块文件
+copy_module_files() {
+    local module_name=$1
+    local target_path=$2
+    local target_libs=$3
+    local wildcard_libs=$4
+
+    print_step "复制 $module_name 文件到目标目录"
+
+    # 创建目标目录
+    mkdir -p "$target_path" || {
+        log "ERROR" "无法创建目标目录: $target_path"
+        return 1
+    }
+
+    # 复制目标库文件
+    local success=true
+    IFS=' ' read -ra libs <<< "$target_libs"
+    for lib in "${libs[@]}"; do
+        if [ -f "$lib" ]; then
+            if ! cp -f "$lib" "$target_path/" || ! chmod 755 "$target_path/$(basename "$lib")"; then
+                log "ERROR" "复制文件失败: $lib"
+                success=false
+            fi
+        else
+            log "WARN" "文件不存在: $lib"
+        fi
+    done
+
+    # 复制通配符匹配的库文件
+    if [ -n "$wildcard_libs" ]; then
+        IFS=' ' read -ra patterns <<< "$wildcard_libs"
+        for pattern in "${patterns[@]}"; do
+            # 移除引号
+            pattern="${pattern//[\"']/}"
+            for lib in $pattern; do
+                if [ -f "$lib" ]; then
+                    if ! cp -f "$lib" "$target_path/" || ! chmod 755 "$target_path/$(basename "$lib")"; then
+                        log "ERROR" "复制文件失败: $lib"
+                        success=false
+                    fi
+                fi
+            done
+        done
+    fi
+
+    if $success; then
+        log "INFO" "$module_name 文件复制完成"
+        return 0
+    else
+        log "ERROR" "$module_name 文件复制过程中出现错误"
+        return 1
+    fi
+}
+
+###################
+# 配置管理
+###################
+
+# 加载配置
+load_config() {
+    if [ ! -f "$DEFAULT_CONFIG_FILE" ]; then
+        log "ERROR" "配置文件不存在: $DEFAULT_CONFIG_FILE"
+        return 1
+    fi
+
+    log "INFO" "加载配置文件: $DEFAULT_CONFIG_FILE"
+
+    # 读取基本配置
+    source "$DEFAULT_CONFIG_FILE"
+
+    # 验证必要配置
+    if [ -z "$compile_path" ] || [ -z "$binary_path" ]; then
+        log "ERROR" "配置文件缺少必要参数: compile_path 或 binary_path"
+        return 1
+    fi
+
+    # 验证至少有一个模块配置
+    local has_module=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^([A-Z_]+):$ ]]; then
+            has_module=1
+            break
+        fi
+    done < "$DEFAULT_CONFIG_FILE"
+
+    if [ $has_module -eq 0 ]; then
+        log "ERROR" "配置文件缺少模块配置"
+        return 1
+    fi
+
+    # 设置全局变量
+    COMPILE_PATH="$compile_path"
+    BINARY_PATH="$binary_path"
+    BUILD_OPTS="${build_opts:-clean build}"
+    JOB_CPUS="${job_cpus:-8}"
+    DEBUG_MODE="${debug_mode:-0}"
+
+    log "INFO" "配置加载成功"
+    return 0
+}
+
+# 保存配置
+save_config() {
+    local config_dir=$(dirname "$DEFAULT_CONFIG_FILE")
+    mkdir -p "$config_dir"
+
+    log "INFO" "保存配置到: $DEFAULT_CONFIG_FILE"
+
+    cat >"$DEFAULT_CONFIG_FILE" <<EOF
+        # DLP编译脚本配置文件
+        # 自动生成于: $(date)
+
+        # 路径配置
+        COMPILE_PATH="$COMPILE_PATH"
+        BINARY_PATH="$BINARY_PATH"
+
+        # 编译选项
+        BUILD_OPTS="$BUILD_OPTS"
+        JOB_CPUS="$JOB_CPUS"
+        DEBUG_MODE="$DEBUG_MODE"
+
+        # 组件配置
+        COMPONENTS=(
+        $(for comp in "${COMPONENTS[@]}"; do
+        echo "    \"$comp\"" done))
+
+        # 其他设置
+        AUTO_BACKUP="$AUTO_BACKUP"
+        AUTO_VERIFY="$AUTO_VERIFY"
+        AUTO_REPORT="$AUTO_REPORT"
+        LOG_LEVEL="$LOG_LEVEL"
+        SHOW_PROGRESS="$SHOW_PROGRESS"
+        ENABLE_PARALLEL="$ENABLE_PARALLEL"
+        AUTO_CLEANUP="$AUTO_CLEANUP"
+        VERBOSE_LOG="$VERBOSE_LOG"
+        BACKUP_KEEP_COUNT="$BACKUP_KEEP_COUNT"
+EOF
+}
+
+###################
+# 编译相关函数
+###################
+
+# 并行编译
+parallel_compile() {
+    local targets=($@)
+    local num_targets=${#targets[@]}
+
+    [ $num_targets -eq 0 ] && return 0
+    [ $num_targets -eq 1 ] || [ "$ENABLE_PARALLEL" -ne 1 ] && {
+        for target in "${targets[@]}"; do
+            compile_component "$target" || return 1
+        done
+        return 0
+    }
+
+    log "INFO" "开始并行编译 $num_targets 个目标"
+    local tmp_dir=$(mktemp -d)
+    log "DEBUG" "并行编译临时目录: $tmp_dir"
+
+    for ((i = 0; i < num_targets; i++)); do
+        local target=${targets[$i]}
+        local status_file="$tmp_dir/status_$i"
+        (
+            if compile_component "$target" 0; then
+                echo "SUCCESS" >"$status_file"
+            else
+                echo "FAILED" >"$status_file"
+            fi
+        ) &
+        log "DEBUG" "启动编译进程: $target (PID: $!)"
+    done
+
+    show_progress 30 "正在并行编译 $num_targets 个目标"
+    wait
+
+    local all_success=1
+    for ((i = 0; i < num_targets; i++)); do
+        local target=${targets[$i]}
+        local status_file="$tmp_dir/status_$i"
+        if [ -f "$status_file" ] && [ "$(cat "$status_file")" = "SUCCESS" ]; then
+            log "INFO" "目标编译成功: $target"
+        else
+            log "ERROR" "目标编译失败: $target"
+            all_success=0
+        fi
+    done
+
+    rm -rf "$tmp_dir"
+    [ $all_success -eq 1 ] && {
+        log "INFO" "所有目标并行编译成功"
+        return 0
+    } || {
+        log "ERROR" "部分目标编译失败"
+        return 1
+    }
+}
+
+###################
+# 显示函数
+###################
+
+# 显示版本信息
+show_version() {
+    echo -e "${BOLD}DLP编译脚本${RESET}"
+    echo -e "版本: $SCRIPT_VERSION"
+    echo -e "构建日期: $(date +%Y-%m-%d)"
+    echo -e "作者: DSAP团队-DLP-GR"
+}
+
+# 显示横幅
+show_banner() {
+    clear
+    echo -e "${BOLD}${BLUE}"
+    echo "  _____  _      _____    _____                      _ _           "
+    echo " |  __ \| |    |  __ \  / ____|                    (_) |          "
+    echo " | |  | | |    | |__) || |     ___  _ __ ___  _ __  _| | ___ _ __ "
+    echo " | |  | | |    |  ___/ | |    / _ \| '_ \` _ \| '_ \| | |/ _ \ '__|"
+    echo " | |__| | |____| |     | |___| (_) | | | | | | |_) | | |  __/ |   "
+    echo " |_____/|______|_|      \_____\___/|_| |_| |_| .__/|_|_|\___|_|   "
+    echo "                                             | |                  "
+    echo "                                             |_|                  "
+    echo -e "${RESET}"
+    echo -e "${BOLD}版本: $SCRIPT_VERSION${RESET} | ${BOLD}构建日期: $(date +%Y-%m-%d)${RESET}"
+    echo -e "${BOLD}作者: DSAP团队-DLP${RESET}"
+    echo -e "${YELLOW}=======================================================${RESET}"
+    echo ""
+}
+
+# 显示帮助信息
+show_help() {
+    show_banner
+    echo -e "${BOLD}用法:${RESET}"
+    echo -e "  $0 [选项] [目标]"
+    echo ""
+    echo -e "${BOLD}选项:${RESET}"
+    echo -e "  -h, --help     显示帮助信息"
+    echo -e "  -v, --version  显示版本信息"
+    echo -e "  -i, --info     显示系统信息"
+    echo -e "  -m, --menu     显示交互式菜单"
+    echo -e "  -b, --backup   备份当前安装"
+    echo -e "  -r, --report   生成安装报告"
+    echo -e "  --verify       验证安装"
+    echo -e "  --clean        清理临时文件"
+    echo -e "  -p, --parallel 启用并行编译"
+    echo -e "  -d, --debug    启用调试模式"
+    echo -e "  --compile-path=路径  指定编译路径"
+    echo -e "  --binary-path=路径   指定安装路径"
+    echo ""
+    echo -e "${BOLD}目标:${RESET}"
+    echo -e "  risk_util      仅编译 risk_util 组件"
+    echo -e "  cfg           仅编译 cfg 组件"
+    echo -e "  processor     仅编译 processor 组件"
+    echo -e "  flusher       仅编译 flusher 组件"
+    echo -e "  crossbow      仅编译 crossbow 组件"
+    echo -e "  all           编译所有组件（默认）"
+    echo ""
+    echo -e "${BOLD}示例:${RESET}"
+    echo -e "  $0 --help"
+    echo -e "  $0 -m"
+    echo -e "  $0 --compile-path=/path/to/compile --binary-path=/path/to/install"
+    echo -e "  $0 -p all"
+    echo -e "  $0 risk_util cfg"
+}
+
+# 显示安装摘要
+show_summary() {
+    print_header "安装摘要"
+
+    echo -e "${BOLD}编译信息:${RESET}"
+    echo -e "  编译路径: $COMPILE_PATH"
+    echo -e "  安装路径: $BINARY_PATH"
+    echo -e "  编译选项: $BUILD_OPTS"
+    echo -e "  CPU线程数: $JOB_CPUS"
+    echo -e "  调试模式: $([ "$DEBUG_MODE" == "1" ] && echo "启用" || echo "禁用")"
+    echo ""
+
+    echo -e "${BOLD}安装文件:${RESET}"
+    if [ -d "$BINARY_LIB" ]; then
+        ls -l "$BINARY_LIB" 2>/dev/null || echo "  无文件"
+    else
+        echo "  目录不存在"
+    fi
+    echo ""
+
+    echo -e "${BOLD}验证结果:${RESET}"
+    if verify_installation >/dev/null 2>&1; then
+        echo -e "  ${GREEN}安装验证: 通过${RESET}"
+    else
+        echo -e "  ${RED}安装验证: 失败${RESET}"
+    fi
+    echo ""
+
+    echo -e "${BOLD}日志信息:${RESET}"
+    echo -e "  日志文件: $LOG_FILE"
+    echo ""
+
+    if [ "$AUTO_BACKUP" == "1" ]; then
+        echo -e "${BOLD}备份信息:${RESET}"
+        if [ -d "$DEFAULT_BACKUP_DIR" ]; then
+            ls -l "$DEFAULT_BACKUP_DIR"/*.tar.gz 2>/dev/null || echo "  无备份文件"
+        else
+            echo "  备份目录不存在"
+        fi
+        echo ""
+    fi
+}
+
+show_menu() {
+    local choice
+
+    while true; do
+        clear
+        show_banner
+
+        echo -e "${BOLD}当前配置:${RESET}"
+        echo -e "  ${BOLD}编译路径:${RESET} $COMPILE_PATH"
+        echo -e "  ${BOLD}安装路径:${RESET} $BINARY_PATH"
+        echo -e "  ${BOLD}CPU线程数:${RESET} $JOB_CPUS"
+        echo -e "  ${BOLD}调试模式:${RESET} $([ "$DEBUG_MODE" == "1" ] && echo "启用" || echo "禁用")"
+        echo -e "  ${BOLD}自动备份:${RESET} $([ "$AUTO_BACKUP" == "1" ] && echo "启用" || echo "禁用")"
+        echo -e "  ${BOLD}自动验证:${RESET} $([ "$AUTO_VERIFY" == "1" ] && echo "启用" || echo "禁用")"
+        echo -e "  ${BOLD}自动报告:${RESET} $([ "$AUTO_REPORT" == "1" ] && echo "启用" || echo "禁用")"
+        echo ""
+
+        echo -e "${BOLD}请选择操作:${RESET}"
+        echo -e "  ${BOLD}编译选项:${RESET}"
+        echo -e "    ${BOLD}1.${RESET} 编译并安装所有组件"
+        echo -e "    ${BOLD}2.${RESET} 仅编译 risk_util"
+        echo -e "    ${BOLD}3.${RESET} 仅编译 cfg"
+        echo -e "    ${BOLD}4.${RESET} 仅编译 processor"
+        echo -e "    ${BOLD}5.${RESET} 仅编译 flusher"
+        echo -e "    ${BOLD}6.${RESET} 仅编译 crossbow"
+        echo -e "    ${BOLD}7.${RESET} 并行编译所有组件"
+        echo -e "  ${BOLD}工具选项:${RESET}"
+        echo -e "    ${BOLD}8.${RESET} 备份当前安装"
+        echo -e "    ${BOLD}9.${RESET} 验证安装"
+        echo -e "    ${BOLD}10.${RESET} 生成安装报告"
+        echo -e "    ${BOLD}11.${RESET} 清理临时文件"
+        echo -e "  ${BOLD}配置选项:${RESET}"
+        echo -e "    ${BOLD}12.${RESET} 修改编译路径"
+        echo -e "    ${BOLD}13.${RESET} 修改安装路径"
+        echo -e "    ${BOLD}14.${RESET} 修改CPU线程数"
+        echo -e "    ${BOLD}15.${RESET} 切换调试模式"
+        echo -e "    ${BOLD}16.${RESET} 切换自动备份"
+        echo -e "    ${BOLD}17.${RESET} 切换自动验证"
+        echo -e "    ${BOLD}18.${RESET} 切换自动报告"
+        echo -e "    ${BOLD}19.${RESET} 保存当前配置"
+        echo -e "    ${BOLD}20.${RESET} 恢复默认配置"
+        echo -e "  ${BOLD}0.${RESET} 退出"
+        echo ""
+        echo -e "${YELLOW}请输入选项 [0-20]:${RESET} "
+        read -r choice
+
+        case $choice in
+        1)
+            compile_component "risk_util" && compile_component "cfg" && compile_component "crossbow"
+            [ "$AUTO_VERIFY" == "1" ] && verify_installation
+            show_summary
+            read -p "按任意键继续..." -n1
+            ;;
+        2)
+            compile_component "risk_util"
+            read -p "按任意键继续..." -n1
+            ;;
+        3)
+            compile_component "cfg"
+            read -p "按任意键继续..." -n1
+            ;;
+        4)
+            compile_component "processor"
+            read -p "按任意键继续..." -n1
+            ;;
+        5)
+            compile_component "flusher"
+            read -p "按任意键继续..." -n1
+            ;;
+        6)
+            compile_component "crossbow"
+            read -p "按任意键继续..." -n1
+            ;;
+        7)
+            parallel_compile "./risk_monitor/src-plugins-crossbow/processors/risk_util" \
+                "./risk_monitor/src-plugins-cfgd/libcfg" \
+                "./risk_monitor/src-plugins-crossbow"
+            [ "$AUTO_VERIFY" == "1" ] && verify_installation
+            show_summary
+            read -p "按任意键继续..." -n1
+            ;;
+        8)
+            backup_binary
+            read -p "按任意键继续..." -n1
+            ;;
+        9)
+            verify_installation
+            read -p "按任意键继续..." -n1
+            ;;
+        10)
+            generate_report
+            read -p "按任意键继续..." -n1
+            ;;
+        11)
+            cleanup
+            read -p "按任意键继续..." -n1
+            ;;
+        12)
+            echo -e "当前编译路径: $COMPILE_PATH"
+            echo -e "请输入新的编译路径: "
+            read -r new_path
+            if [ -n "$new_path" ]; then
+                COMPILE_PATH="$new_path"
+                update_paths || {
+                    log "ERROR" "更新编译路径失败"
+                    exit 1
+                }
+            fi
+            ;;
+        13)
+            echo -e "当前安装路径: $BINARY_PATH"
+            echo -e "请输入新的安装路径: "
+            read -r new_path
+            if [ -n "$new_path" ]; then
+                BINARY_PATH="$new_path"
+                update_paths || {
+                    log "ERROR" "更新安装路径失败"
+                    exit 1
+                }
+            fi
+            ;;
+        14)
+            echo -e "当前CPU线程数: $JOB_CPUS"
+            echo -e "请输入新的CPU线程数: "
+            read -r new_cpus
+            if [[ "$new_cpus" =~ ^[0-9]+$ ]]; then
+                JOB_CPUS="$new_cpus"
+                update_paths || {
+                    log "ERROR" "更新CPU线程数失败"
+                    exit 1
+                }
+            else
+                log "ERROR" "无效的CPU线程数"
+            fi
+            ;;
+        15)
+            DEBUG_MODE=$((1 - DEBUG_MODE))
+            update_paths || {
+                log "ERROR" "更新调试模式失败"
+                exit 1
+            }
+            log "INFO" "调试模式: $([ "$DEBUG_MODE" == "1" ] && echo "启用" || echo "禁用")"
+            ;;
+        16)
+            AUTO_BACKUP=$((1 - AUTO_BACKUP))
+            log "INFO" "自动备份: $([ "$AUTO_BACKUP" == "1" ] && echo "启用" || echo "禁用")"
+            ;;
+        17)
+            AUTO_VERIFY=$((1 - AUTO_VERIFY))
+            log "INFO" "自动验证: $([ "$AUTO_VERIFY" == "1" ] && echo "启用" || echo "禁用")"
+            ;;
+        18)
+            AUTO_REPORT=$((1 - AUTO_REPORT))
+            log "INFO" "自动报告: $([ "$AUTO_REPORT" == "1" ] && echo "启用" || echo "禁用")"
+            ;;
+        19)
+            save_config
+            read -p "按任意键继续..." -n1
+            ;;
+        20)
+            # 恢复默认配置
+            COMPILE_PATH="/home/dsap/dsap_compile-beta_0.1.12_x86-64"
+            BINARY_PATH="/home/dsap/api_risk_0.1.1_x86_64"
+            BUILD_OPTS="clean build"
+            JOB_CPUS=8
+            DEBUG_MODE=0
+            AUTO_BACKUP=0
+            AUTO_VERIFY=1
+            AUTO_REPORT=0
+            SHOW_PROGRESS=1
+            ENABLE_PARALLEL=0
+            AUTO_CLEANUP=1
+            VERBOSE_LOG=0
+            BACKUP_KEEP_COUNT=5
+            COMPONENTS=()
+
+            update_paths || {
+                log "ERROR" "恢复默认配置失败"
+                exit 1
+            }
+
+            log "INFO" "已恢复默认配置"
+            read -p "按任意键继续..." -n1
+            ;;
+        0)
+            echo "退出程序..."
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}无效选项，请重试${RESET}"
+            sleep 2
+            ;;
+        esac
+    done
+}
+
+###################
+# 主函数
+###################
+
+main() {
+    # 初始化
+    LOG_FILE="$DEFAULT_LOG_DIR/compile_$(date +%Y%m%d%H%M%S).log"
+    mkdir -p "$DEFAULT_LOG_DIR"
+
+    # 显示横幅
+    show_banner
+
+    # 加载配置
+    load_config || {
+        log "ERROR" "配置加载失败"
+        exit 1
+    }
+
+    # 检查操作系统并更新路径
+    check_os || {
+        log "ERROR" "操作系统检查失败"
+        exit 1
+    }
+
+    # 更新路径
+    update_paths || {
+        log "ERROR" "路径更新失败"
+        exit 1
+    }
+
+    # 开始计时
+    start_timer
+
+    # 解析命令行参数
+    local target=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help | help)
+            show_help
+            exit 0
+            ;;
+        -v | --version | version)
+            show_version
+            exit 0
+            ;;
+        -d | --debug)
+            DEBUG_MODE=1
+            shift
+            ;;
+        *)
+            target="$1"
+            shift
+            ;;
+        esac
+    done
+
+    # 编译目标模块
+    if [ -n "$target" ]; then
+        compile_module "$target" "$DEFAULT_CONFIG_FILE" || {
+            log "ERROR" "模块编译失败: $target"
+            exit 1
+        }
+    else
+        # 编译所有模块
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ ^([A-Z_]+):$ ]]; then
+                local module_name="${BASH_REMATCH[1]}"
+                compile_module "$module_name" "$DEFAULT_CONFIG_FILE" || {
+                    log "ERROR" "模块编译失败: $module_name"
+                    exit 1
+                }
+            fi
+        done < "$DEFAULT_CONFIG_FILE"
+    fi
+
+    # 停止计时
+    stop_timer
+
+    log "INFO" "编译完成"
+    return 0
+}
+
+# 设置错误处理陷阱
+trap 'handle_error ${LINENO} "$BASH_COMMAND" "执行命令时发生错误"' ERR
+
+# 执行主函数
+main "$@"
+
+exit $?
